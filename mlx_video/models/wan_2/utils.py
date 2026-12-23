@@ -6,6 +6,21 @@ import mlx.core as mx
 import mlx.nn as nn
 
 
+def _read_on_cpu(model_path: Path, dtype: mx.Dtype | None = None) -> dict:
+    """A checkpoint's weights, read (and converted to ``dtype``) on the CPU.
+
+    Done on the GPU, reading a large checkpoint from a slow disk (an external drive) and
+    upcasting it is one command buffer that outlives Metal's watchdog: an 11 GB T5 read cold
+    from a ~400 MB/s drive aborts the run with kIOGPUCommandBufferCallbackErrorTimeout.
+    """
+    with mx.stream(mx.cpu):
+        weights = mx.load(str(model_path))
+        if dtype is not None:
+            weights = {k: v.astype(dtype) for k, v in weights.items()}
+        mx.eval(weights)
+    return weights
+
+
 def load_wan_model(
     model_path: Path,
     config,
@@ -35,7 +50,7 @@ def load_wan_model(
             class_predicate=lambda path, m: _quantize_predicate(path, m),
         )
 
-    weights = mx.load(str(model_path))
+    weights = _read_on_cpu(model_path)
 
     # Apply LoRAs: dequantize+merge for quantized models, weight merge for bf16
     if loras:
@@ -81,8 +96,7 @@ def load_t5_encoder(model_path: Path, config):
         num_buckets=config.t5_num_buckets,
         shared_pos=False,
     )
-    weights = mx.load(str(model_path))
-    weights = {k: v.astype(mx.float32) for k, v in weights.items()}
+    weights = _read_on_cpu(model_path, mx.float32)
     encoder.load_weights(list(weights.items()))
     mx.eval(encoder.parameters())
     return encoder
@@ -105,9 +119,8 @@ def load_vae_decoder(model_path: Path, config=None):
 
         vae = WanVAE(z_dim=16)
 
-    weights = mx.load(str(model_path))
     # Upcast VAE weights to float32 for quality — official Wan2.2 runs VAE in float32
-    weights = {k: v.astype(mx.float32) for k, v in weights.items()}
+    weights = _read_on_cpu(model_path, mx.float32)
     vae.load_weights(list(weights.items()), strict=False)
     mx.eval(vae.parameters())
     return vae
@@ -128,8 +141,7 @@ def load_vae_encoder(model_path: Path, config=None):
 
         vae = Wan22VAEEncoder(z_dim=config.vae_z_dim if config else 48)
 
-    weights = mx.load(str(model_path))
-    weights = {k: v.astype(mx.float32) for k, v in weights.items()}
+    weights = _read_on_cpu(model_path, mx.float32)
     vae.load_weights(list(weights.items()), strict=False)
     mx.eval(vae.parameters())
     return vae

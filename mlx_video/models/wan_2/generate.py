@@ -69,6 +69,7 @@ def generate_video(
     prompt: str,
     negative_prompt: str | None = None,
     image: str | None = None,
+    end_image: str | None = None,
     width: int = 1280,
     height: int = 704,
     num_frames: int = 81,
@@ -333,7 +334,11 @@ def generate_video(
     # Load tokenizer
     from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained("google/umt5-xxl")
+    # A model folder that carries its own tokenizer runs offline.
+    local_tokenizer = model_dir / "tokenizer"
+    tokenizer = AutoTokenizer.from_pretrained(
+        str(local_tokenizer) if local_tokenizer.is_dir() else "google/umt5-xxl"
+    )
 
     # Encode prompts
     print(f"{Colors.BLUE}Encoding text...{Colors.RESET}")
@@ -371,27 +376,41 @@ def generate_video(
             # and construct y tensor with mask + encoded latents
             from PIL import Image
 
-            img = Image.open(image).convert("RGB")
-            scale = max(width / img.width, height / img.height)
-            img = img.resize(
-                (round(img.width * scale), round(img.height * scale)), Image.LANCZOS
-            )
-            x1, y1 = (img.width - width) // 2, (img.height - height) // 2
-            img = img.crop((x1, y1, x1 + width, y1 + height))
-            img_arr = mx.array(
-                np.array(img, dtype=np.float32) / 255.0 * 2.0 - 1.0
-            )  # [H, W, 3]
-            img_chw = img_arr.transpose(2, 0, 1)  # [3, H, W]
+            def _frame(path):
+                img = Image.open(path).convert("RGB")
+                scale = max(width / img.width, height / img.height)
+                img = img.resize(
+                    (round(img.width * scale), round(img.height * scale)),
+                    Image.LANCZOS,
+                )
+                x1, y1 = (img.width - width) // 2, (img.height - height) // 2
+                img = img.crop((x1, y1, x1 + width, y1 + height))
+                arr = mx.array(np.array(img, dtype=np.float32) / 255.0 * 2.0 - 1.0)
+                return arr.transpose(2, 0, 1)  # [3, H, W]
 
-            # Build video: first frame = image, rest = zeros -> [3, F, H, W]
+            img_arr = None
+            img_chw = _frame(image)
+
+            # Build video: first frame = image, rest = zeros -> [3, F, H, W];
+            # with an end image, its last frame is that image (first-last-frame).
             # Chunked encoding processes 1-frame + 4-frame chunks with temporal caching
-            video = mx.concatenate(
-                [
-                    img_chw[:, None, :, :],
-                    mx.zeros((3, num_frames - 1, height, width)),
-                ],
-                axis=1,
-            )
+            if end_image is not None:
+                video = mx.concatenate(
+                    [
+                        img_chw[:, None, :, :],
+                        mx.zeros((3, num_frames - 2, height, width)),
+                        _frame(end_image)[:, None, :, :],
+                    ],
+                    axis=1,
+                )
+            else:
+                video = mx.concatenate(
+                    [
+                        img_chw[:, None, :, :],
+                        mx.zeros((3, num_frames - 1, height, width)),
+                    ],
+                    axis=1,
+                )
 
             # Encode through Wan2.1 VAE -> [1, z_dim, T_lat, H_lat, W_lat]
             vae_enc = load_vae_encoder(vae_path, config)
@@ -401,9 +420,20 @@ def generate_video(
 
             # Build mask: 1 for first frame, 0 for rest -> rearrange to [4, T_lat, H, W]
             msk = mx.ones((1, num_frames, h_latent, w_latent))
-            msk = mx.concatenate(
-                [msk[:, :1], mx.zeros((1, num_frames - 1, h_latent, w_latent))], axis=1
-            )
+            if end_image is not None:
+                msk = mx.concatenate(
+                    [
+                        msk[:, :1],
+                        mx.zeros((1, num_frames - 2, h_latent, w_latent)),
+                        msk[:, -1:],
+                    ],
+                    axis=1,
+                )
+            else:
+                msk = mx.concatenate(
+                    [msk[:, :1], mx.zeros((1, num_frames - 1, h_latent, w_latent))],
+                    axis=1,
+                )
             # Repeat first frame 4x, concat rest: [1, 4 + (F-1), H_lat, W_lat]
             msk = mx.concatenate(
                 [
@@ -824,6 +854,12 @@ def main():
         help="Path to input image for I2V (omit for T2V mode)",
     )
     parser.add_argument(
+        "--end-image",
+        type=str,
+        default=None,
+        help="Path to the last frame (first-last-frame, I2V-14B only)",
+    )
+    parser.add_argument(
         "--negative-prompt",
         type=str,
         default=None,
@@ -954,6 +990,7 @@ def main():
         prompt=args.prompt,
         negative_prompt=neg_prompt,
         image=args.image,
+        end_image=args.end_image,
         width=args.width,
         height=args.height,
         num_frames=args.num_frames,
